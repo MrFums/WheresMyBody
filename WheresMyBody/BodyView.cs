@@ -90,11 +90,16 @@ namespace WheresMyBody
 
         // Small parts that stick up above the shoulders from a rig or armor, such as a radio antenna, are left out of
         // the copy. Measured on the game's gear meshes, where up is z and the shoulders top out at 1.6 m: this
-        // catches the radio antenna on the TV-109 and MK3 and nothing else. One trimmed mesh per gear mesh, kept
-        // while any body is shown (null when nothing is trimmed).
+        // catches the radio antenna on the TV-109 and MK3 and nothing else. A bigger part counts too when it reaches
+        // well above the shoulders (1.7 m), as the long antenna on the S&S PlateFrame (Big Pipe's rig) does; the
+        // highest shoulder strap on any rig or armor reaches 1.61 m. One trimmed mesh per gear mesh, kept while any
+        // body is shown (null when nothing is trimmed).
         private const float ShoulderTop = 1.605f;
         private const float AboveMain = 0.02f;
         private const float SmallPart = 0.02f;
+        private const float WellAbove = 1.7f;
+        private const float LargerPart = 0.05f;
+        private static bool _loggedUnread;
         private static readonly Dictionary<Mesh, Mesh> Trimmed = new Dictionary<Mesh, Mesh>();
 
         private sealed class Clone
@@ -852,16 +857,46 @@ namespace WheresMyBody
         {
             if (Trimmed.TryGetValue(mesh, out Mesh trimmed))
                 return trimmed;
-            trimmed = mesh.isReadable ? Trim(mesh) : null;
+            try
+            {
+                trimmed = Trim(mesh);
+            }
+            catch (Exception e)
+            {
+                trimmed = null;
+                Unread(mesh, e.Message);
+            }
             Trimmed[mesh] = trimmed;
             return trimmed;
         }
 
+        private static void Unread(Mesh mesh, string why)
+        {
+            if (_loggedUnread)
+                return;
+            _loggedUnread = true;
+            Plugin.Log.LogWarning($"{Plugin.Name}: couldn't read the gear mesh {mesh.name} to look for antennas, so any it has still show ({why}).");
+        }
+
         // The mesh split into its separate parts; parts that are small, reach above the largest part and above the
-        // shoulders are dropped from a copy of it. Null when there is nothing to drop.
+        // shoulders, or a little bigger and reach well above the shoulders, are dropped from a copy of it. Null when
+        // there is nothing to drop.
         private static Mesh Trim(Mesh mesh)
         {
-            Vector3[] vertices = mesh.vertices;
+            Vector3[] vertices;
+            int[][] triangles;
+            byte[][] streams = null;
+            if (mesh.isReadable)
+            {
+                vertices = mesh.vertices;
+                triangles = new int[mesh.subMeshCount][];
+                for (int s = 0; s < triangles.Length; s++)
+                    triangles[s] = mesh.GetTriangles(s);
+            }
+            else if (!ReadFromGpu(mesh, out vertices, out triangles, out streams))
+            {
+                return null;
+            }
             int count = vertices.Length;
             if (count == 0)
                 return null;
@@ -879,11 +914,10 @@ namespace WheresMyBody
                 else
                     byPosition[key] = i;
             }
-            int subMeshes = mesh.subMeshCount;
-            var triangles = new int[subMeshes][];
+            int subMeshes = triangles.Length;
             for (int s = 0; s < subMeshes; s++)
             {
-                int[] tris = triangles[s] = mesh.GetTriangles(s);
+                int[] tris = triangles[s];
                 for (int t = 0; t + 2 < tris.Length; t += 3)
                 {
                     Union(parent, tris[t], tris[t + 1]);
@@ -911,13 +945,16 @@ namespace WheresMyBody
             bool any = false;
             for (int i = 0; i < count; i++)
             {
-                if (size[i] == 0 || i == main || size[i] > count * SmallPart)
+                if (size[i] == 0 || i == main)
                     continue;
-                if (top[i] > mainTop + AboveMain && top[i] > ShoulderTop)
+                if ((size[i] <= count * SmallPart && top[i] > mainTop + AboveMain && top[i] > ShoulderTop)
+                    || (size[i] <= count * LargerPart && top[i] > WellAbove))
                     any = dropped[i] = true;
             }
             if (!any)
                 return null;
+            if (streams != null)
+                return Rebuilt(mesh, streams, triangles, dropped, parent);
             Mesh copy = Instantiate(mesh);
             copy.name = mesh.name + " WheresMyBody";
             var kept = new List<int>();
@@ -935,6 +972,177 @@ namespace WheresMyBody
                 }
                 copy.SetTriangles(kept, s, false);
             }
+            return copy;
+        }
+
+        // Some gear meshes ship without their data kept for scripts to read (Big Pipe's rig, the Redut), so it is read
+        // back once from the graphics card instead: each vertex stream as it is, and the triangles. The game's own
+        // mesh is left as it is. False, and nothing trimmed, when it can't be read or doesn't look right.
+        private static bool ReadFromGpu(Mesh mesh, out Vector3[] vertices, out int[][] triangles, out byte[][] streams)
+        {
+            vertices = null;
+            triangles = null;
+            streams = null;
+            int count = mesh.vertexCount;
+            if (count == 0 || mesh.blendShapeCount > 0 || !mesh.HasVertexAttribute(VertexAttribute.Position)
+                || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32
+                || mesh.GetVertexAttributeDimension(VertexAttribute.Position) < 3)
+            {
+                Unread(mesh, "its vertices aren't laid out as expected");
+                return false;
+            }
+            var read = new byte[mesh.vertexBufferCount][];
+            for (int s = 0; s < read.Length; s++)
+            {
+                using (GraphicsBuffer buffer = mesh.GetVertexBuffer(s))
+                {
+                    int bytes = count * mesh.GetVertexBufferStride(s);
+                    if (buffer == null || buffer.count * buffer.stride < bytes)
+                    {
+                        Unread(mesh, "no vertex buffer on the graphics card");
+                        return false;
+                    }
+                    read[s] = new byte[bytes];
+                    buffer.GetData(read[s], 0, 0, bytes);
+                }
+            }
+            int[] indices;
+            using (GraphicsBuffer buffer = mesh.GetIndexBuffer())
+            {
+                if (buffer == null || (buffer.stride != 2 && buffer.stride != 4))
+                {
+                    Unread(mesh, "no index buffer on the graphics card");
+                    return false;
+                }
+                var bytes = new byte[buffer.count * buffer.stride];
+                buffer.GetData(bytes);
+                indices = new int[buffer.count];
+                for (int i = 0; i < indices.Length; i++)
+                    indices[i] = buffer.stride == 2 ? BitConverter.ToUInt16(bytes, i * 2) : BitConverter.ToInt32(bytes, i * 4);
+            }
+
+            int stream = mesh.GetVertexAttributeStream(VertexAttribute.Position);
+            int stride = mesh.GetVertexBufferStride(stream);
+            int offset = mesh.GetVertexAttributeOffset(VertexAttribute.Position);
+            byte[] data = read[stream];
+            Bounds bounds = mesh.bounds;
+            bounds.Expand(0.05f);
+            var points = new Vector3[count];
+            for (int i = 0; i < count; i++)
+            {
+                int at = i * stride + offset;
+                points[i] = new Vector3(BitConverter.ToSingle(data, at), BitConverter.ToSingle(data, at + 4), BitConverter.ToSingle(data, at + 8));
+                if (!bounds.Contains(points[i]))
+                {
+                    Unread(mesh, "its vertices read back outside the mesh");
+                    return false;
+                }
+            }
+            if (!WeightsLookRight(mesh, read, count))
+            {
+                Unread(mesh, "its bone weights read back wrong");
+                return false;
+            }
+
+            var tris = new int[mesh.subMeshCount][];
+            for (int s = 0; s < tris.Length; s++)
+            {
+                SubMeshDescriptor sub = mesh.GetSubMesh(s);
+                if (sub.topology != MeshTopology.Triangles || sub.indexStart + sub.indexCount > indices.Length)
+                {
+                    Unread(mesh, "its triangles aren't laid out as expected");
+                    return false;
+                }
+                tris[s] = new int[sub.indexCount];
+                for (int i = 0; i < sub.indexCount; i++)
+                {
+                    int index = indices[sub.indexStart + i] + sub.baseVertex;
+                    if (index < 0 || index >= count)
+                    {
+                        Unread(mesh, "its triangles read back wrong");
+                        return false;
+                    }
+                    tris[s][i] = index;
+                }
+            }
+            vertices = points;
+            triangles = tris;
+            streams = read;
+            return true;
+        }
+
+        // the bone weights of each vertex add up to one, as they do in the game's meshes
+        private static bool WeightsLookRight(Mesh mesh, byte[][] read, int count)
+        {
+            if (!mesh.HasVertexAttribute(VertexAttribute.BlendWeight))
+                return true;
+            VertexAttributeFormat format = mesh.GetVertexAttributeFormat(VertexAttribute.BlendWeight);
+            int dimension = mesh.GetVertexAttributeDimension(VertexAttribute.BlendWeight);
+            int stream = mesh.GetVertexAttributeStream(VertexAttribute.BlendWeight);
+            int stride = mesh.GetVertexBufferStride(stream);
+            int offset = mesh.GetVertexAttributeOffset(VertexAttribute.BlendWeight);
+            byte[] data = read[stream];
+            for (int i = 0; i < count; i++)
+            {
+                float sum = 0f;
+                for (int d = 0; d < dimension; d++)
+                {
+                    if (format == VertexAttributeFormat.Float32)
+                        sum += BitConverter.ToSingle(data, i * stride + offset + d * 4);
+                    else if (format == VertexAttributeFormat.UNorm8)
+                        sum += data[i * stride + offset + d] / 255f;
+                    else if (format == VertexAttributeFormat.UNorm16)
+                        sum += BitConverter.ToUInt16(data, i * stride + offset + d * 2) / 65535f;
+                    else
+                        return false;
+                }
+                // with fewer than four weights stored, the last is what's left over
+                if (sum < 0.98f - (dimension < 4 ? 1f : 0f) || sum > 1.02f)
+                    return false;
+            }
+            return true;
+        }
+
+        // a new mesh from what was read back: the same vertex streams, the triangles of the dropped parts left out
+        private static Mesh Rebuilt(Mesh mesh, byte[][] streams, int[][] triangles, bool[] dropped, int[] parent)
+        {
+            const MeshUpdateFlags quiet = MeshUpdateFlags.DontValidateIndices | MeshUpdateFlags.DontRecalculateBounds
+                | MeshUpdateFlags.DontNotifyMeshUsers | MeshUpdateFlags.DontResetBoneBounds;
+            Matrix4x4[] bindposes = mesh.GetBindposes().ToArray();
+            if (bindposes.Length == 0)
+            {
+                Unread(mesh, "no bind poses");
+                return null;
+            }
+            var copy = new Mesh { name = mesh.name + " WheresMyBody" };
+            copy.SetVertexBufferParams(mesh.vertexCount, mesh.GetVertexAttributes());
+            for (int s = 0; s < streams.Length; s++)
+                copy.SetVertexBufferData(streams[s], 0, 0, streams[s].Length, s, quiet);
+            var kept = new List<int>();
+            var starts = new int[triangles.Length];
+            for (int s = 0; s < triangles.Length; s++)
+            {
+                starts[s] = kept.Count;
+                int[] tris = triangles[s];
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    if (dropped[Find(parent, tris[t])])
+                        continue;
+                    kept.Add(tris[t]);
+                    kept.Add(tris[t + 1]);
+                    kept.Add(tris[t + 2]);
+                }
+            }
+            copy.SetIndexBufferParams(kept.Count, IndexFormat.UInt32);
+            copy.SetIndexBufferData(kept, 0, 0, kept.Count, quiet);
+            copy.subMeshCount = triangles.Length;
+            for (int s = 0; s < triangles.Length; s++)
+            {
+                int end = s + 1 < triangles.Length ? starts[s + 1] : kept.Count;
+                copy.SetSubMesh(s, new SubMeshDescriptor(starts[s], end - starts[s]), quiet);
+            }
+            copy.bindposes = bindposes;
+            copy.bounds = mesh.bounds;
             return copy;
         }
 
