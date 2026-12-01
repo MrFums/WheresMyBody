@@ -87,8 +87,15 @@ namespace WheresMyBody
         // are hidden. Only the renderers this switched off are switched back on.
         private bool _bodyArms;
         private readonly List<Renderer> _hiddenHands = new List<Renderer>();
-        // TEST-ONLY: remove before release
-        private static bool _loggedBones;
+
+        // Small parts that stick up above the shoulders from a rig or armor, such as a radio antenna, are left out of
+        // the copy. Measured on the game's gear meshes, where up is z and the shoulders top out at 1.6 m: this
+        // catches the radio antenna on the TV-109 and MK3 and nothing else. One trimmed mesh per gear mesh, kept
+        // while any body is shown (null when nothing is trimmed).
+        private const float ShoulderTop = 1.605f;
+        private const float AboveMain = 0.02f;
+        private const float SmallPart = 0.02f;
+        private static readonly Dictionary<Mesh, Mesh> Trimmed = new Dictionary<Mesh, Mesh>();
 
         private sealed class Clone
         {
@@ -457,7 +464,6 @@ namespace WheresMyBody
             ShowHands();
             if (!_bodyArms || !_body.BodySkins.TryGetValue(EBodyModelPart.Hands, out LoddedSkin hands) || hands == null)
                 return;
-            LogBonesOnce(hands);
             foreach (Renderer renderer in hands.GetRenderers())
             {
                 if (renderer == null || renderer.forceRenderingOff)
@@ -475,56 +481,6 @@ namespace WheresMyBody
                     renderer.forceRenderingOff = false;
             }
             _hiddenHands.Clear();
-        }
-
-        // TEST-ONLY: remove before release. Whether the first person arms and the body share their arm bones.
-        private void LogBonesOnce(LoddedSkin hands)
-        {
-            if (_loggedBones)
-                return;
-            _loggedBones = true;
-            SkinnedMeshRenderer handSkin = null;
-            foreach (Renderer renderer in hands.GetRenderers())
-            {
-                if ((handSkin = renderer as SkinnedMeshRenderer) != null)
-                    break;
-            }
-            SkinnedMeshRenderer bodySkin = null;
-            foreach (Clone clone in _clones)
-            {
-                if (clone.Key == TorsoKey && (bodySkin = clone.Source) != null)
-                    break;
-            }
-            if (handSkin == null || bodySkin == null)
-            {
-                Plugin.Log.LogInfo($"{Plugin.Name} TEST: no skin to compare (hands {handSkin != null}, body {bodySkin != null})");
-                return;
-            }
-            var handBones = new HashSet<Transform>(handSkin.bones);
-            var bodyBones = new HashSet<Transform>(bodySkin.bones);
-            var handOnly = new List<string>();
-            int shared = 0;
-            foreach (Transform bone in handBones)
-            {
-                if (bone == null)
-                    continue;
-                if (bodyBones.Contains(bone))
-                    shared++;
-                else
-                    handOnly.Add(bone.name);
-            }
-            var bodyArmOnly = new List<string>();
-            foreach (Transform bone in bodyBones)
-            {
-                if (bone == null || handBones.Contains(bone))
-                    continue;
-                Part part = Classify(bone);
-                if (part == Part.LeftArm || part == Part.RightArm)
-                    bodyArmOnly.Add(bone.name);
-            }
-            Plugin.Log.LogInfo($"{Plugin.Name} TEST: hands {handSkin.name} / body {bodySkin.name}: {shared} shared bones. "
-                + $"Hands only ({handOnly.Count}): {string.Join(", ", handOnly)}. "
-                + $"Body arm only ({bodyArmOnly.Count}): {string.Join(", ", bodyArmOnly)}");
         }
 
         internal void RefreshSlot(EquipmentSlot slot)
@@ -650,6 +606,7 @@ namespace WheresMyBody
             _clones.Clear();
             DestroyLean();
             ShowHands();
+            ClearTrimmedIfIdle();
             if (_body == null)
                 return;
             foreach (EquipmentSlot slot in Slots)
@@ -673,6 +630,7 @@ namespace WheresMyBody
             ShowHands();
             if (_body != null && Active.TryGetValue(_body, out BodyView view) && view == this)
                 Active.Remove(_body);
+            ClearTrimmedIfIdle();
         }
 
         private void LateUpdate()
@@ -880,12 +838,135 @@ namespace WheresMyBody
             copy.sharedMesh = null;
             copy.bones = mapped;
             copy.rootBone = source.rootBone;
-            copy.sharedMesh = mesh;
+            Mesh trimmed = (clone.Key == (int)EquipmentSlot.TacticalVest || clone.Key == (int)EquipmentSlot.ArmorVest)
+                && Plugin.HideAntennas.Value ? WithoutAntennas(mesh) : null;
+            copy.sharedMesh = trimmed != null ? trimmed : mesh;
             copy.localBounds = source.localBounds;
             for (int i = 0; i < mesh.blendShapeCount; i++)
                 copy.SetBlendShapeWeight(i, source.GetBlendShapeWeight(i));
             if (clone.Shown)
                 copy.enabled = true;
+        }
+
+        private static Mesh WithoutAntennas(Mesh mesh)
+        {
+            if (Trimmed.TryGetValue(mesh, out Mesh trimmed))
+                return trimmed;
+            trimmed = mesh.isReadable ? Trim(mesh) : null;
+            Trimmed[mesh] = trimmed;
+            return trimmed;
+        }
+
+        // The mesh split into its separate parts; parts that are small, reach above the largest part and above the
+        // shoulders are dropped from a copy of it. Null when there is nothing to drop.
+        private static Mesh Trim(Mesh mesh)
+        {
+            Vector3[] vertices = mesh.vertices;
+            int count = vertices.Length;
+            if (count == 0)
+                return null;
+            var parent = new int[count];
+            for (int i = 0; i < count; i++)
+                parent[i] = i;
+            // vertices split along a seam sit at the same point, to a tenth of a millimetre, and belong to the same part
+            var byPosition = new Dictionary<Vector3Int, int>(count);
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 v = vertices[i];
+                var key = new Vector3Int(Mathf.RoundToInt(v.x * 1e4f), Mathf.RoundToInt(v.y * 1e4f), Mathf.RoundToInt(v.z * 1e4f));
+                if (byPosition.TryGetValue(key, out int other))
+                    Union(parent, i, other);
+                else
+                    byPosition[key] = i;
+            }
+            int subMeshes = mesh.subMeshCount;
+            var triangles = new int[subMeshes][];
+            for (int s = 0; s < subMeshes; s++)
+            {
+                int[] tris = triangles[s] = mesh.GetTriangles(s);
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    Union(parent, tris[t], tris[t + 1]);
+                    Union(parent, tris[t], tris[t + 2]);
+                }
+            }
+            var size = new int[count];
+            var top = new float[count];
+            for (int i = 0; i < count; i++)
+                top[i] = float.MinValue;
+            int main = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int root = Find(parent, i);
+                size[root]++;
+                top[root] = Mathf.Max(top[root], vertices[i].z);
+                if (size[root] > size[main])
+                    main = root;
+            }
+            float mainTop = top[main];
+            // not laid out like the meshes this was measured on
+            if (mainTop < 1.2f || mainTop > 2f)
+                return null;
+            var dropped = new bool[count];
+            bool any = false;
+            for (int i = 0; i < count; i++)
+            {
+                if (size[i] == 0 || i == main || size[i] > count * SmallPart)
+                    continue;
+                if (top[i] > mainTop + AboveMain && top[i] > ShoulderTop)
+                    any = dropped[i] = true;
+            }
+            if (!any)
+                return null;
+            Mesh copy = Instantiate(mesh);
+            copy.name = mesh.name + " WheresMyBody";
+            var kept = new List<int>();
+            for (int s = 0; s < subMeshes; s++)
+            {
+                int[] tris = triangles[s];
+                kept.Clear();
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    if (dropped[Find(parent, tris[t])])
+                        continue;
+                    kept.Add(tris[t]);
+                    kept.Add(tris[t + 1]);
+                    kept.Add(tris[t + 2]);
+                }
+                copy.SetTriangles(kept, s, false);
+            }
+            return copy;
+        }
+
+        private static int Find(int[] parent, int i)
+        {
+            while (parent[i] != i)
+            {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        }
+
+        private static void Union(int[] parent, int a, int b)
+        {
+            a = Find(parent, a);
+            b = Find(parent, b);
+            if (a != b)
+                parent[a] = b;
+        }
+
+        // the trimmed meshes go once no body is shown
+        private static void ClearTrimmedIfIdle()
+        {
+            if (Active.Count > 0)
+                return;
+            foreach (Mesh mesh in Trimmed.Values)
+            {
+                if (mesh != null)
+                    Destroy(mesh);
+            }
+            Trimmed.Clear();
         }
 
         private static bool IsUpperArm(Transform bone)

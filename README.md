@@ -13,7 +13,7 @@ SPT 4.1.x. Client only.
 To update, extract over the old one. To remove, delete `BepInEx\plugins\WheresMyBody`.
 
 ## Settings
-In F12, under Fums-WheresMyBody. Each part of your body and gear has its own switch: torso, upper arms, body armor, chest rig, backpack (off by default), holstered pistol and knife. Body arms instead of first person arms (off by default) shows your body's own arms in place of the game's first person arms; it needs Torso on. Enabled turns the whole mod off.
+In F12, under Fums-WheresMyBody. Each part of your body and gear has its own switch: torso, upper arms, body armor, chest rig, backpack (off by default), holstered pistol and knife. Body arms instead of first person arms (off by default) shows your body's own arms in place of the game's first person arms; it needs Torso on. Hide antennas (on by default) hides the radio antennas that stick up from some chest rigs and body armor. Enabled turns the whole mod off.
 
 ## Issues
 Please report issues on [GitHub issues](https://github.com/MrFums/WheresMyBody/issues).

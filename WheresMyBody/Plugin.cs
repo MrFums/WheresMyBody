@@ -26,6 +26,7 @@ namespace WheresMyBody
         internal static ConfigEntry<bool> Torso;
         internal static ConfigEntry<bool> Sleeves;
         internal static ConfigEntry<bool> BodyArms;
+        internal static ConfigEntry<bool> HideAntennas;
         internal static ConfigEntry<bool> Armor;
         internal static ConfigEntry<bool> Rig;
         internal static ConfigEntry<bool> Backpack;
@@ -66,6 +67,10 @@ namespace WheresMyBody
             Backpack = Config.Bind("3. Gear", "Backpack", false,
                 new ConfigDescription("Show your backpack and its straps. Off by default: a large backpack can reach into view when you look up or sprint.",
                     null, Order(78)));
+            HideAntennas = Config.Bind("3. Gear", "Hide antennas", true,
+                new ConfigDescription("Hide small parts that stick up above your shoulders from a chest rig or body armor, such as the radio "
+                    + "antenna on the TV-109 and MK3 rigs. Up close they fill the edge of your view. Your shadow still shows them.",
+                    null, Order(77)));
 
             Pistol = Config.Bind("4. Weapons", "Holstered pistol", true,
                 new ConfigDescription("Show the pistol in your holster.", null, Order(70)));
@@ -76,6 +81,7 @@ namespace WheresMyBody
             Torso.SettingChanged += OnSettingChanged;
             Sleeves.SettingChanged += OnSettingChanged;
             BodyArms.SettingChanged += OnSettingChanged;
+            HideAntennas.SettingChanged += OnSettingChanged;
             Armor.SettingChanged += OnSettingChanged;
             Rig.SettingChanged += OnSettingChanged;
             Backpack.SettingChanged += OnSettingChanged;
